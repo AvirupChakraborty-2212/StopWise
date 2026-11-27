@@ -2,7 +2,7 @@
 
 > **Course Project — IE624: Generative and Agentic AI (IIT Bombay)**  
 > **Instructor:** Prof. Manjesh K. Hanawal  
-> **Authors:** Ashish Avhad (`25M2115`), Avirup Chakraborty (`25M2120`), Ayon Mandal (`25N0455`)
+> **Authors:** Ashish Avhad (`25M2115`), Avirup Chakraborty (`25M2120`)
 
 ---
 
