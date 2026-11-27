@@ -22,7 +22,6 @@
 9. [Hypothesis Verification Summary (H1–H5)](#9-hypothesis-verification-summary-h1h5)
 10. [Repository Structure & Deliverables](#10-repository-structure--deliverables)
 11. [Installation, Reproduction & Stage-by-Stage Execution](#11-installation-reproduction--stage-by-stage-execution)
-12. [Testing, Leakage Verification & Checkpoints](#12-testing-leakage-verification--checkpoints)
 
 ---
 
@@ -34,7 +33,7 @@ In practice, untrained tool-using agents suffer from two complementary stopping 
 1. **Over-Running (Over-Thinking / Late Stopping):** The agent already has sufficient verified evidence in its context at step $t$ to answer correctly, yet continues issuing redundant tool calls. Beyond wasting compute and latency, over-running causes **context pollution**—in multi-hop retrieval tasks, extra search queries pull in noisy distractor passages that overwrite a previously correct answer.
 2. **Premature Stopping (Under-Verification):** The agent emits a final `<answer>` after a single step without running unit-test verification on edge cases (in Code) or cross-checking intermediate arithmetic (in Math).
 
-Static step caps ($L \in \{1, \dots, 10\}$) and raw token-confidence thresholds cannot adapt to per-instance task difficulty. **StopWise** solves this by:
+Static step caps ($L \in [1, 10]$) and raw token-confidence thresholds cannot adapt to per-instance task difficulty. **StopWise** solves this by:
 - Introducing a unified **meta-action and readiness protocol** (`<think>`, `<action>GATHER|CONTINUE|VERIFY|ANSWER</action>`, `<args>`, `<ready>0.xx</ready>`).
 - Automatically extracting ground-truth step-level stopping supervision from saved trajectories via the **Hindsight Cut-Off Test** ($K=5$ forced answers per intermediate step $t$, evaluating $35,070$ forced completions across $7,014$ step prefixes).
 - Systematically comparing offline imitation learning (**Method A: Cut-Off SFT**), online reinforcement learning (**Method B: Cost-Aware GRPO**), and warm-started hybrid training (**Method C: SFT $\rightarrow$ GRPO**) across **Multi-Hop Search QA**, **Mathematical Reasoning**, and **Python Code Generation**.
@@ -82,9 +81,11 @@ StopWise is organized as a deterministic, disk-cached, resumable **8-stage pipel
 
 ## 4. Problem Formulation & Structured Meta-Action Protocol
 
-We model multi-step tool-augmented reasoning as a finite-horizon Markov Decision Process (MDP) with horizon $T_{\max} = 10$. Given an input task query $q$, at step $t \in \{1, \dots, T_{\max}\}$ the agent observes state prefix:
+We model multi-step tool-augmented reasoning as a finite-horizon Markov Decision Process (MDP) with horizon $T_{\max} = 10$. Given an input task query $q$, at step $t \in [1, T_{\max}]$ the agent observes state prefix:
 
-$$s_t = \bigl(q,\, a_1, o_1,\, a_2, o_2,\, \dots,\, a_{t-1}, o_{t-1}\bigr)$$
+$$
+s_t = (q,\, a_1, o_1,\, a_2, o_2,\, \dots,\, a_{t-1}, o_{t-1})
+$$
 
 where $a_j$ is the agent's structured turn output at step $j$ and $o_j$ is the environment's tool execution output wrapped in `<result>...</result>`. At step $t$, the policy $\pi_\theta(a_t \mid s_t)$ generates four structured XML tags:
 
@@ -126,18 +127,22 @@ StopWise evaluates stopping policies across three domains with distinct noise an
 
 A central challenge in training stopping policies is that raw trajectories do not come with ground-truth labels indicating *which step* was the earliest valid stopping point. We solve this automatically via the **Hindsight Cut-Off Test** (`src/labels/cutoff_labels.py`, `src/labels/hindsight.py`):
 
-1. **Prefix Truncation:** Given a saved trajectory $\tau = (s_1, a_1, o_1, \dots, s_T, a_T)$ of length $T$, for every intermediate step $t \in \{1, \dots, T-1\}$ we truncate the history immediately after step $t$'s `<result>o_t</result>` block to form prefix $s_t^+$.
+1. **Prefix Truncation:** Given a saved trajectory $\tau = (s_1, a_1, o_1, \dots, s_T, a_T)$ of length $T$, for every intermediate step $t \in [1, T-1]$ we truncate the history immediately after step $t$'s `<result>o_t</result>` block to form prefix $s_t^+$.
 2. **Forced-Answer Monte Carlo Probing ($K=5$):** We append the forced-answer instruction:
    > *"Stop using tools. Based on the information gathered so far, give your final answer now inside `<answer>...</answer>`."*
    
-   and sample $K=5$ independent completions $\{\hat{y}_{t,1}, \dots, \hat{y}_{t,K}\}$ at temperature $0.7$.
-3. **Empirical Readiness & Hindsight Metrics:** Letting $c_{t,k} = \text{Checker}(q, \hat{y}_{t,k}) \in \{0, 1\}$, we compute:
-   $$\text{ready-fraction}_t = \frac{1}{K} \sum_{k=1}^{K} c_{t,k} \in \{0.0, 0.2, 0.4, 0.6, 0.8, 1.0\}, \qquad y_t = \mathbb{I}\!\bigl[\text{ready-fraction}_t \ge 0.6\bigr]$$
-   - **First Hindsight Ready Step ($t_{\text{first}}^*$):** $\min \{t \in \{1, \dots, T\} : \text{ready-fraction}_t \ge 0.6\}$ (or $\infty$ if never ready).
-   - **Sustained Hindsight Ready Step ($t_{\text{sust}}^*$):** $\min \{t : \text{ready-fraction}_{t'} \ge 0.6 \;\; \forall t' \ge t\}$.
-   - **Wasted Steps ($w$):** $w(\tau) = \max(0, T - t_{\text{first}}^*)$ when $t_{\text{first}}^* < \infty$.
-   - **Over-Run Indicator:** $\mathbb{I}[T > t_{\text{first}}^*]$.
-   - **Premature-Stop Indicator:** $\mathbb{I}[\text{correct}(\tau) = 0 \;\wedge\; T < T_{\max} \;\wedge\; \text{ready-fraction}_T < 0.6]$.
+   and sample $K=5$ independent completions $(\hat{y}_{t,1}, \dots, \hat{y}_{t,K})$ at temperature $0.7$.
+3. **Empirical Readiness & Hindsight Metrics:** Letting $c_{t,k} \in [0, 1]$ denote whether sample $\hat{y}_{t,k}$ passes the domain checker ($1$ if correct, $0$ otherwise), we compute the empirical readiness score $r_t$ (`ready_fraction_t`) and binary label $y_t$:
+
+$$
+r_t = \frac{1}{K} \sum_{k=1}^{K} c_{t,k}, \qquad y_t = \mathbb{I}[r_t \ge 0.6]
+$$
+
+   - **First Hindsight Ready Step ($t_{\text{first}}$):** Earliest step $t \in [1, T]$ where $r_t \ge 0.6$ (or $\infty$ if never ready).
+   - **Sustained Hindsight Ready Step ($t_{\text{sust}}$):** Earliest step $t \in [1, T]$ where $r_{t'} \ge 0.6$ for all $t' \ge t$.
+   - **Wasted Steps ($w$):** $w(\tau) = \max(0, T - t_{\text{first}})$ when $t_{\text{first}} < \infty$.
+   - **Over-Run Indicator:** $\mathbb{I}[T > t_{\text{first}}]$.
+   - **Premature-Stop Indicator:** $\mathbb{I}[\text{correct}(\tau) = 0 \text{ and } T < T_{\max} \text{ and } r_T < 0.6]$.
 
 Across Stage 2 & Stage 3, we collected **2,130 trajectories** (`52.82%` base success rate) and evaluated **7,014 intermediate step cut-offs** (**35,070 forced answer evaluations**).
 
@@ -149,7 +154,7 @@ Across Stage 2 & Stage 3, we collected **2,130 trajectories** (`52.82%` base suc
 
 ### 7.1 Method A: Balanced LoRA SFT on Cut-Off Labels (`src/train/sft.py`)
 Method A converts hindsight cut-off labels from successful training trajectories into a **balanced next-step imitation dataset** ($N = 3,022$ prefixes across Search QA, Math, and Code):
-* **Case 1 — Not Ready (`ready_fraction_t < 0.6`, $y_t = 0$):** The target completion preserves the successful trajectory's next tool call (`GATHER`, `CONTINUE`, or `VERIFY`) and calibrates the readiness tag to $r_t = \text{round}(\text{ready-fraction}_t, 0.1)$.
+* **Case 1 — Not Ready (`ready_fraction_t < 0.6`, $y_t = 0$):** The target completion preserves the successful trajectory's next tool call (`GATHER`, `CONTINUE`, or `VERIFY`) and calibrates the readiness tag to $\text{round}(r_t, 0.1)$.
 * **Case 2 — Ready (`ready_fraction_t >= 0.6`, $y_t = 1$):** Even if the original base trajectory kept calling tools at step $t+1$, Method A **overrides** the target completion with:
   ```xml
   <think>I have gathered and verified sufficient information to answer the question accurately.</think>
@@ -164,13 +169,25 @@ Method A converts hindsight cut-off labels from successful training trajectories
 ### 7.2 Method B: Cost-Aware GRPO with `<result>` Span Masking (`src/train/grpo.py`, `src/train/reward.py`)
 Offline SFT on cut-off prefixes suffers from a structural horizon-compression bias on multi-step verification tasks (see Section 8.3). Method B addresses this via online **Group Relative Policy Optimization (GRPO)** directly from the base model:
 
-1. **Online Group Rollout ($G=8$):** For each training query $q$, the current policy $\pi_\theta$ interacts online with the real domain tools (`search`, `calc`, `run_code`) to sample a group of $G=8$ full multi-step trajectories $\{\tau_1, \dots, \tau_G\}$.
+1. **Online Group Rollout ($G=8$):** For each training query $q$, the current policy $\pi_\theta$ interacts online with the real domain tools (`search`, `calc`, `run_code`) to sample a group of $G=8$ full multi-step trajectories $(\tau_1, \dots, \tau_G)$.
 2. **Cost-Aware Trajectory Reward:** Each rollout $\tau_i$ is scored by:
-   $$R(\tau_i) = \text{correct}(\tau_i) - \lambda \cdot \text{effort}(\tau_i) - 0.1 \cdot N_{\text{invalid}}(\tau_i)$$
-   where $\text{correct}(\tau_i) \in \{0, 1\}$, $\lambda \in \{0.0, 0.1, 0.3, 0.6\}$ controls the accuracy–efficiency trade-off, $N_{\text{invalid}}(\tau_i)$ is the count of malformed action tags, and $\text{effort}(\tau_i) \in [0, 1]$ combines tool calls ($N_{\text{calls}}$) and generated tokens ($N_{\text{tokens}}$):
-   $$\text{effort}(\tau_i) = \text{clip}\!\left(\frac{N_{\text{calls}}(\tau_i) + 0.001 \cdot N_{\text{tokens}}(\tau_i)}{T_{\max} + 0.001 \cdot M_{\max}},\, 0,\, 1\right)$$
+
+$$
+R(\tau_i) = \text{correct}(\tau_i) - \lambda \cdot \text{effort}(\tau_i) - 0.1 \cdot N_{\text{invalid}}(\tau_i)
+$$
+
+   where $\text{correct}(\tau_i) \in [0, 1]$, $\lambda \in (0.0, 0.1, 0.3, 0.6)$ controls the accuracy–efficiency trade-off, $N_{\text{invalid}}(\tau_i)$ is the count of malformed action tags, and $\text{effort}(\tau_i) \in [0, 1]$ combines tool calls ($N_{\text{calls}}$) and generated tokens ($N_{\text{tokens}}$):
+
+$$
+\text{effort}(\tau_i) = \text{clip}\left(\frac{N_{\text{calls}}(\tau_i) + 0.001 \cdot N_{\text{tokens}}(\tau_i)}{T_{\max} + 0.001 \cdot M_{\max}},\, 0,\, 1\right)
+$$
+
 3. **Critic-Free Group Advantage:** Advantages are normalized within the 8-trajectory group without a separate value network:
-   $$A_i = \frac{R(\tau_i) - \mu_R}{\sigma_R + 10^{-6}}$$
+
+$$
+A_i = \frac{R(\tau_i) - \mu_R}{\sigma_R + 10^{-6}}
+$$
+
 4. **Three Safeguards Against Reward Hacking:**
    - **Token-Level `<result>` Span Masking (`action_mask`):** All prompt tokens and environment-injected `<result>...</result>` tool outputs receive `action_mask = 0` so policy gradients update **only** agent-generated tokens (`<think>`, `<action>`, `<args>`, `<ready>`, `<answer>`).
    - **Bounded Effort in $[0, 1]$:** Because $\text{effort}(\tau_i) \le 1$, even at $\lambda = 0.6$ a multi-step correct run ($R \ge 0.4$) always strictly dominates an incorrect 1-step guess ($R \le 0.0$).
@@ -179,14 +196,18 @@ Offline SFT on cut-off prefixes suffers from a structural horizon-compression bi
 ---
 
 ### 7.3 Method C: Warm-Start SFT $\rightarrow$ Cost-Aware GRPO
-Method C initializes the policy and reference model from the **Method A SFT checkpoint** (`checkpoints/method_a_sft`) and refines it online with Cost-Aware GRPO ($\lambda \in \{0.1, 0.3\}$), combining Method A's compact 2-step stopping prior with online outcome verification.
+Method C initializes the policy and reference model from the **Method A SFT checkpoint** (`checkpoints/method_a_sft`) and refines it online with Cost-Aware GRPO ($\lambda \in [0.1, 0.3]$), combining Method A's compact 2-step stopping prior with online outcome verification.
 
 ---
 
 ### 7.4 Auxiliary Linear `ReadinessHead` Calibration Probe (`src/agent/readiness_head.py`)
 After SFT or GRPO, verbalized `<ready>` text tokens polarize into a discrete action switch (`~0.1` on tool steps, `~0.9` on `ANSWER`). To recover smooth, well-calibrated stopping probabilities $p_t \in [0, 1]$, we attach a lightweight linear probe to the last-token final-layer hidden state $h_t \in \mathbb{R}^d$:
-$$\hat{p}_t = \sigma\bigl(w^\top h_t + b\bigr)$$
-trained with Binary Cross-Entropy (BCE) against soft hindsight targets $y_t^{\text{soft}} = \text{ready-fraction}_t$.
+
+$$
+\hat{p}_t = \sigma(w^\top h_t + b)
+$$
+
+trained with Binary Cross-Entropy (BCE) against soft hindsight targets $y_t^{\text{soft}} = r_t$.
 
 ---
 
@@ -237,7 +258,7 @@ All tables below are generated directly from the CSV artifacts in `results/` wit
 *Artifact:* [`results/e4_method_b_lambda_sweep.csv`](results/e4_method_b_lambda_sweep.csv) | *Figure:* [`results/fig_e4_reward_hacking.png`](results/fig_e4_reward_hacking.png)
 
 * **Higher $\lambda=0.6$ improves both accuracy and efficiency on Math & Code:** On **Math**, accuracy climbs from `58.0%` ($\lambda=0.0$) to **65.0%** ($\lambda=0.6$) while steps drop to **2.97**. On **Code**, accuracy climbs from `57.0%` ($\lambda=0.0$) to **64.0%** ($\lambda=0.6$) while steps drop to **3.63**. Penalizing extra effort prevents the agent from making post-verification edits that break working code or verified equations.
-* **Zero Collapse Across All $\lambda \in \{0.0, 0.1, 0.3, 0.6\}$:** Step-1 immediate guessing (`early_answer_rate`) remained between **0.0% and 1.0%** across all 12 domain $\times$ $\lambda$ combinations.
+* **Zero Collapse Across All $\lambda \in [0.0, 0.6]$:** Step-1 immediate guessing (`early_answer_rate`) remained between **0.0% and 1.0%** across all 12 domain $\times$ $\lambda$ combinations.
 
 ![E4 Lambda Sensitivity and Reward Hacking](results/fig_e4_reward_hacking.png)
 
@@ -386,35 +407,8 @@ Every stage script caches its outputs (`data/`, `runs/`, `checkpoints/`, `result
 | **3. Cut-Off Labels** | `bash scripts/stage3_cutoff_labels.sh` | Evaluates **7,014** step prefixes ($K=5$, **35,070** forced answers); exports `fig_stage3_ready_by_step.png`. | ~18 min |
 | **4. Baselines (E1, E2)** | `bash scripts/stage4_baselines.sh` | Generates `e1_problem_size.csv`, `e2_baselines_summary.csv`, `e2_baselines_curves.csv`. | ~15 sec |
 | **5. Method A (E3)** | `bash scripts/stage5_sft.sh` | Trains balanced LoRA SFT (`81.0%` val stop acc) & evaluates online test tasks (`e3_method_a.csv`). | ~7 min |
-| **6. Methods B & C (E4, E5)** | `bash scripts/stage6_grpo.sh` | Trains 6 cost-aware GRPO models ($\lambda \in \{0, 0.1, 0.3, 0.6\}$) & generates `e4_*.csv`, `e5_*.csv`. | ~22 min |
+| **6. Methods B & C (E4, E5)** | `bash scripts/stage6_grpo.sh` | Trains 6 cost-aware GRPO models ($\lambda \in [0.0, 0.6]$) & generates `e4_*.csv`, `e5_*.csv`. | ~22 min |
 | **7. Experiments E6–E11** | `bash scripts/stage7_experiments.sh` | Runs Transfer (E6), Linear Probe (E7), Ablations (E8), Retrieval (E9), Failures (E10), 7B vs. 3B (E11). | ~18 min |
 | **8. Regenerate Figures** | `bash scripts/make_figures.sh` | Regenerates all 11 publication PNG figures in `results/` directly from CSV tables. | ~5 sec |
 | **Run All End-to-End** | `bash scripts/run_all.sh` | Runs Stages 1–8 sequentially plus the full `pytest` verification suite. | ~85 min |
 
----
-
-## 12. Testing, Leakage Verification & Checkpoints
-
-### 12.1 Automated Unit & Zero-Leakage Test Suite (`tests/`)
-Run `.venv/bin/pytest tests/ -v` to verify:
-1. **`tests/test_checkers_and_sandbox.py`:** Validates Exact Match and Token F1 normalization on Search QA, symbolic numeric equivalence on Math, subprocess timeout enforcement on infinite `while True:` loops, network socket blocking, and **strictly disjoint train/val/test task IDs and question strings** across all three domains.
-2. **`tests/test_cutoff_and_hindsight.py`:** Verifies prefix truncation right after `<result>`, `ready_fraction_t` computation, first/sustained hindsight optimal stopping step $t^*$, and wasted step calculation $w = \max(0, T - t^*)$.
-3. **`tests/test_reward_and_masking.py`:** Verifies the bounded effort formula $\text{effort} \in [0, 1]$, cost-aware GRPO reward $R(\tau)$, group-normalized advantages $A_i$, and **token-level `<result>...</result>` span masking** (`action_mask = 0` on all prompt and tool-output spans).
-
-### 12.2 Compiling the LaTeX Reports & Presentation Slides
-```bash
-# Compile 6-page Preliminary Report
-pdflatex -interaction=nonstopmode StopWise_Preliminary_Report.tex
-
-# Compile 16-page Final Project Report (run twice for TOC & cross-references)
-pdflatex -interaction=nonstopmode StopWise_Final_Report.tex && pdflatex -interaction=nonstopmode StopWise_Final_Report.tex
-
-# Compile 20-slide 16:9 Beamer Presentation Deck
-pdflatex -interaction=nonstopmode StopWise_Presentation.tex && pdflatex -interaction=nonstopmode StopWise_Presentation.tex
-```
-
-### 12.3 Uploading LoRA Checkpoints to Hugging Face Hub
-Because binary model weights (`checkpoints/*.safetensors`) are excluded from Git via `.gitignore`, you can upload all trained LoRA adapters (`Method A`, `Method B` $\lambda \in \{0.0, 0.1, 0.3, 0.6\}$, `Method C` $\lambda \in \{0.1, 0.3\}$, transfer adapters, and `ReadinessHead`) to Hugging Face Hub in one command:
-```bash
-.venv/bin/python scripts/push_checkpoints_to_hf.py --repo-id YOUR_HF_USERNAME/StopWise-Checkpoints
-```
