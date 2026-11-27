@@ -132,12 +132,12 @@ A central challenge in training stopping policies is that raw trajectories do no
    
    and sample $K=5$ independent completions $\{\hat{y}_{t,1}, \dots, \hat{y}_{t,K}\}$ at temperature $0.7$.
 3. **Empirical Readiness & Hindsight Metrics:** Letting $c_{t,k} = \text{Checker}(q, \hat{y}_{t,k}) \in \{0, 1\}$, we compute:
-   $$\text{ready\_fraction}_t = \frac{1}{K} \sum_{k=1}^{K} c_{t,k} \in \{0.0, 0.2, 0.4, 0.6, 0.8, 1.0\}, \qquad y_t = \mathbb{I}\!\bigl[\text{ready\_fraction}_t \ge 0.6\bigr]$$
-   - **First Hindsight Ready Step ($t_{\text{first}}^*$):** $\min \{t \in \{1, \dots, T\} : \text{ready\_fraction}_t \ge 0.6\}$ (or $\infty$ if never ready).
-   - **Sustained Hindsight Ready Step ($t_{\text{sust}}^*$):** $\min \{t : \text{ready\_fraction}_{t'} \ge 0.6 \;\; \forall t' \ge t\}$.
+   $$\text{ready-fraction}_t = \frac{1}{K} \sum_{k=1}^{K} c_{t,k} \in \{0.0, 0.2, 0.4, 0.6, 0.8, 1.0\}, \qquad y_t = \mathbb{I}\!\bigl[\text{ready-fraction}_t \ge 0.6\bigr]$$
+   - **First Hindsight Ready Step ($t_{\text{first}}^*$):** $\min \{t \in \{1, \dots, T\} : \text{ready-fraction}_t \ge 0.6\}$ (or $\infty$ if never ready).
+   - **Sustained Hindsight Ready Step ($t_{\text{sust}}^*$):** $\min \{t : \text{ready-fraction}_{t'} \ge 0.6 \;\; \forall t' \ge t\}$.
    - **Wasted Steps ($w$):** $w(\tau) = \max(0, T - t_{\text{first}}^*)$ when $t_{\text{first}}^* < \infty$.
    - **Over-Run Indicator:** $\mathbb{I}[T > t_{\text{first}}^*]$.
-   - **Premature-Stop Indicator:** $\mathbb{I}[\text{correct}(\tau) = 0 \;\wedge\; T < T_{\max} \;\wedge\; \text{ready\_fraction}_T < 0.6]$.
+   - **Premature-Stop Indicator:** $\mathbb{I}[\text{correct}(\tau) = 0 \;\wedge\; T < T_{\max} \;\wedge\; \text{ready-fraction}_T < 0.6]$.
 
 Across Stage 2 & Stage 3, we collected **2,130 trajectories** (`52.82%` base success rate) and evaluated **7,014 intermediate step cut-offs** (**35,070 forced answer evaluations**).
 
@@ -149,8 +149,8 @@ Across Stage 2 & Stage 3, we collected **2,130 trajectories** (`52.82%` base suc
 
 ### 7.1 Method A: Balanced LoRA SFT on Cut-Off Labels (`src/train/sft.py`)
 Method A converts hindsight cut-off labels from successful training trajectories into a **balanced next-step imitation dataset** ($N = 3,022$ prefixes across Search QA, Math, and Code):
-* **Case 1 — Not Ready ($\text{ready\_fraction}_t < 0.6$, $y_t = 0$):** The target completion preserves the successful trajectory's next tool call (`GATHER`, `CONTINUE`, or `VERIFY`) and calibrates the readiness tag to $r_t = \text{round}(\text{ready\_fraction}_t, 0.1)$.
-* **Case 2 — Ready ($\text{ready\_fraction}_t \ge 0.6$, $y_t = 1$):** Even if the original base trajectory kept calling tools at step $t+1$, Method A **overrides** the target completion with:
+* **Case 1 — Not Ready (`ready_fraction_t < 0.6`, $y_t = 0$):** The target completion preserves the successful trajectory's next tool call (`GATHER`, `CONTINUE`, or `VERIFY`) and calibrates the readiness tag to $r_t = \text{round}(\text{ready-fraction}_t, 0.1)$.
+* **Case 2 — Ready (`ready_fraction_t >= 0.6`, $y_t = 1$):** Even if the original base trajectory kept calling tools at step $t+1$, Method A **overrides** the target completion with:
   ```xml
   <think>I have gathered and verified sufficient information to answer the question accurately.</think>
   <action>ANSWER</action>
@@ -166,9 +166,9 @@ Offline SFT on cut-off prefixes suffers from a structural horizon-compression bi
 
 1. **Online Group Rollout ($G=8$):** For each training query $q$, the current policy $\pi_\theta$ interacts online with the real domain tools (`search`, `calc`, `run_code`) to sample a group of $G=8$ full multi-step trajectories $\{\tau_1, \dots, \tau_G\}$.
 2. **Cost-Aware Trajectory Reward:** Each rollout $\tau_i$ is scored by:
-   $$R(\tau_i) = \text{correct}(\tau_i) - \lambda \cdot \text{effort}(\tau_i) - 0.1 \cdot \text{invalid\_actions}(\tau_i)$$
-   where $\text{correct}(\tau_i) \in \{0, 1\}$, $\lambda \in \{0.0, 0.1, 0.3, 0.6\}$ controls the accuracy–efficiency trade-off, and $\text{effort}(\tau_i) \in [0, 1]$ combines tool calls and generated tokens:
-   $$\text{effort}(\tau_i) = \text{clip}\!\left(\frac{\text{tool\_calls}(\tau_i) + 0.001 \cdot \text{generated\_tokens}(\tau_i)}{T_{\max} + 0.001 \cdot M_{\max}},\, 0,\, 1\right)$$
+   $$R(\tau_i) = \text{correct}(\tau_i) - \lambda \cdot \text{effort}(\tau_i) - 0.1 \cdot N_{\text{invalid}}(\tau_i)$$
+   where $\text{correct}(\tau_i) \in \{0, 1\}$, $\lambda \in \{0.0, 0.1, 0.3, 0.6\}$ controls the accuracy–efficiency trade-off, $N_{\text{invalid}}(\tau_i)$ is the count of malformed action tags, and $\text{effort}(\tau_i) \in [0, 1]$ combines tool calls ($N_{\text{calls}}$) and generated tokens ($N_{\text{tokens}}$):
+   $$\text{effort}(\tau_i) = \text{clip}\!\left(\frac{N_{\text{calls}}(\tau_i) + 0.001 \cdot N_{\text{tokens}}(\tau_i)}{T_{\max} + 0.001 \cdot M_{\max}},\, 0,\, 1\right)$$
 3. **Critic-Free Group Advantage:** Advantages are normalized within the 8-trajectory group without a separate value network:
    $$A_i = \frac{R(\tau_i) - \mu_R}{\sigma_R + 10^{-6}}$$
 4. **Three Safeguards Against Reward Hacking:**
@@ -186,7 +186,7 @@ Method C initializes the policy and reference model from the **Method A SFT chec
 ### 7.4 Auxiliary Linear `ReadinessHead` Calibration Probe (`src/agent/readiness_head.py`)
 After SFT or GRPO, verbalized `<ready>` text tokens polarize into a discrete action switch (`~0.1` on tool steps, `~0.9` on `ANSWER`). To recover smooth, well-calibrated stopping probabilities $p_t \in [0, 1]$, we attach a lightweight linear probe to the last-token final-layer hidden state $h_t \in \mathbb{R}^d$:
 $$\hat{p}_t = \sigma\bigl(w^\top h_t + b\bigr)$$
-trained with Binary Cross-Entropy (BCE) against soft hindsight targets $y_t^{\text{soft}} = \text{ready\_fraction}_t$.
+trained with Binary Cross-Entropy (BCE) against soft hindsight targets $y_t^{\text{soft}} = \text{ready-fraction}_t$.
 
 ---
 
